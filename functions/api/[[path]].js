@@ -13,6 +13,8 @@ const PBKDF2_ITER = 100_000; // el máximo que acepta Cloudflare Workers
 const COOKIE = 'ah_session';
 const USER_RE = /^[a-z0-9._-]{2,32}$/;
 const ROLES = new Set(['admin', 'member']);
+const AVATAR_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+const MAX_AVATAR = 150_000;
 
 const enc = new TextEncoder();
 const json = (data, status = 200, extra = {}) => new Response(JSON.stringify(data), {
@@ -60,7 +62,7 @@ async function sessionCookie(secret, user) {
 async function currentUser(request, env, secret) {
   const [username, exp, sig] = readCookie(request, COOKIE).split('~');
   if (!username || !sig || !(Number(exp) > Date.now() / 1000)) return null;
-  const user = await env.DB.prepare('SELECT username, salt, role FROM users WHERE username = ?1').bind(username).first();
+  const user = await env.DB.prepare('SELECT username, salt, role, avatar FROM users WHERE username = ?1').bind(username).first();
   if (!user) return null;
   return sameBytes(enc.encode(sig), enc.encode(await sign(secret, username, exp, user.salt))) ? user : null;
 }
@@ -74,6 +76,8 @@ async function ensureTables(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, hash TEXT NOT NULL, salt TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
   ]);
+  // Columna agregada después: en bases viejas se suma sola (si ya existe, el error se ignora).
+  try { await db.prepare('ALTER TABLE users ADD COLUMN avatar TEXT').run(); } catch { /* ya existe */ }
   ready.add(db);
 }
 
@@ -142,7 +146,7 @@ async function users(request, env, me, path) {
   const method = request.method;
   if (me.role !== 'admin') return json({ error: 'Solo un administrador puede gestionar usuarios.' }, 403);
   if (path.length === 1 && method === 'GET') {
-    const { results } = await env.DB.prepare('SELECT username, role, created_at FROM users ORDER BY created_at').all();
+    const { results } = await env.DB.prepare('SELECT username, role, created_at, avatar FROM users ORDER BY created_at').all();
     return json({ users: results });
   }
   if (path.length === 1 && method === 'POST') {
@@ -204,7 +208,13 @@ export async function onRequest({ request, env, params }) {
   const me = await currentUser(request, env, secret);
   if (!me) return json({ error: 'Iniciá sesión para continuar.' }, 401);
 
-  if (path[0] === 'me' && method === 'GET') return json({ user: me.username, role: me.role });
+  if (path[0] === 'me' && method === 'GET') return json({ user: me.username, role: me.role, avatar: me.avatar || '' });
+  if (path[0] === 'avatar' && method === 'POST') {
+    const avatar = String((await readBody(request)).avatar || '');
+    if (avatar && (avatar.length > MAX_AVATAR || !AVATAR_RE.test(avatar))) return json({ error: 'La foto no es válida o es demasiado grande.' }, 400);
+    await env.DB.prepare('UPDATE users SET avatar = ?1 WHERE username = ?2').bind(avatar || null, me.username).run();
+    return json({ ok: true });
+  }
   if (path[0] === 'password' && method === 'POST') return changeOwnPassword(request, env, secret, me);
   if (path[0] === 'users') return users(request, env, me, path);
 
