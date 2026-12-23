@@ -83,8 +83,6 @@ async function ensureTables(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, hash TEXT NOT NULL, salt TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, type TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL)'),
-    db.prepare('CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, chunk INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)'),
-    db.prepare('CREATE TABLE IF NOT EXISTS video_chunks (id TEXT NOT NULL, n INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (id, n))'),
   ]);
   // Columna agregada después: en bases viejas se suma sola (si ya existe, el error se ignora).
   try { await db.prepare('ALTER TABLE users ADD COLUMN avatar TEXT').run(); } catch { /* ya existe */ }
@@ -198,22 +196,46 @@ async function changeOwnPassword(request, env, secret, me) {
   return json({ ok: true }, 200, { 'set-cookie': await sessionCookie(secret, { ...row, salt }) });
 }
 
+// En el plan gratis cada base D1 tiene un tope de 500 MB. Los videos van a una base aparte (binding VIDEOS)
+// para que nunca llenen la base del hub. Sin esa base, se usa la principal con un tope chico.
+const VIDEO_CAP_OWN = 450 * 1024 * 1024;
+const VIDEO_CAP_SHARED = 150 * 1024 * 1024;
+const videoReady = new WeakSet();
+async function videoDB(env) {
+  const db = env.VIDEOS || env.DB;
+  if (!videoReady.has(db)) {
+    await db.batch([
+      db.prepare('CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, chunk INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)'),
+      db.prepare('CREATE TABLE IF NOT EXISTS video_chunks (id TEXT NOT NULL, n INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (id, n))'),
+    ]);
+    videoReady.add(db);
+  }
+  return { db, cap: env.VIDEOS ? VIDEO_CAP_OWN : VIDEO_CAP_SHARED, own: !!env.VIDEOS };
+}
+
 const toBytes = (v) => (v instanceof Uint8Array ? v : new Uint8Array(v instanceof ArrayBuffer ? v : v || []));
 
 async function video(request, env, path) {
   const method = request.method;
+  const { db, cap, own } = await videoDB(env);
+  if (path.length === 2 && path[1] === 'usage' && method === 'GET') {
+    const { used } = await db.prepare('SELECT COALESCE(SUM(size), 0) AS used FROM videos').first();
+    return json({ used, cap, own });
+  }
   if (path.length === 1 && method === 'POST') {
     const b = await readBody(request);
     const type = String(b.type || ''), size = Number(b.size);
     if (!VIDEO_TYPES.has(type)) return json({ error: 'Subí el video en MP4, MOV o WebM.' }, 400);
     if (!(size > 0) || size > MAX_VIDEO) return json({ error: 'El video tiene que pesar menos de 80 MB.' }, 400);
+    const { used } = await db.prepare('SELECT COALESCE(SUM(size), 0) AS used FROM videos').first();
+    if (used + size > cap) return json({ error: own ? 'Se llenó el espacio para videos (450 MB). Borrá videos de reels ya publicados para liberar lugar.' : 'Se llenó el espacio para videos (150 MB). Creá la base de videos en Cloudflare para tener 450 MB más, o borrá videos de reels ya publicados.' }, 507);
     const id = crypto.randomUUID();
-    await env.DB.prepare('INSERT INTO videos (id, type, size, chunk, done, created_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)').bind(id, type, size, VIDEO_CHUNK, new Date().toISOString()).run();
+    await db.prepare('INSERT INTO videos (id, type, size, chunk, done, created_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)').bind(id, type, size, VIDEO_CHUNK, new Date().toISOString()).run();
     return json({ id, chunk: VIDEO_CHUNK, url: '/api/video/' + id });
   }
   const id = String(path[1] || '');
   if (!/^[0-9a-f-]{36}$/.test(id)) return json({ error: 'Ruta inválida.' }, 400);
-  const meta = await env.DB.prepare('SELECT type, size, chunk, done FROM videos WHERE id = ?1').bind(id).first();
+  const meta = await db.prepare('SELECT type, size, chunk, done FROM videos WHERE id = ?1').bind(id).first();
   if (!meta) return json({ error: 'No existe ese video.' }, 404);
   const total = Math.ceil(meta.size / meta.chunk);
 
@@ -223,17 +245,17 @@ async function video(request, env, path) {
     const bytes = new Uint8Array(await request.arrayBuffer());
     const expected = n === total - 1 ? meta.size - n * meta.chunk : meta.chunk;
     if (bytes.length !== expected) return json({ error: 'La parte llegó incompleta. Probá de nuevo.' }, 400);
-    await env.DB.prepare('INSERT INTO video_chunks (id, n, data) VALUES (?1, ?2, ?3) ON CONFLICT(id, n) DO UPDATE SET data = excluded.data').bind(id, n, bytes).run();
+    await db.prepare('INSERT INTO video_chunks (id, n, data) VALUES (?1, ?2, ?3) ON CONFLICT(id, n) DO UPDATE SET data = excluded.data').bind(id, n, bytes).run();
     return json({ ok: true });
   }
   if (path.length === 3 && path[2] === 'done' && method === 'POST') {
-    const { n } = await env.DB.prepare('SELECT COUNT(*) AS n FROM video_chunks WHERE id = ?1').bind(id).first();
+    const { n } = await db.prepare('SELECT COUNT(*) AS n FROM video_chunks WHERE id = ?1').bind(id).first();
     if (n !== total) return json({ error: 'Faltan partes del video.' }, 400);
-    await env.DB.prepare('UPDATE videos SET done = 1 WHERE id = ?1').bind(id).run();
+    await db.prepare('UPDATE videos SET done = 1 WHERE id = ?1').bind(id).run();
     return json({ ok: true });
   }
   if (path.length === 2 && method === 'DELETE') {
-    await env.DB.batch([env.DB.prepare('DELETE FROM video_chunks WHERE id = ?1').bind(id), env.DB.prepare('DELETE FROM videos WHERE id = ?1').bind(id)]);
+    await db.batch([db.prepare('DELETE FROM video_chunks WHERE id = ?1').bind(id), db.prepare('DELETE FROM videos WHERE id = ?1').bind(id)]);
     return json({ ok: true });
   }
   if (path.length === 2 && method === 'GET') {
@@ -248,7 +270,7 @@ async function video(request, env, path) {
     }
     if (end - start + 1 > MAX_RANGE) { end = start + MAX_RANGE - 1; partial = true; }
     const first = Math.floor(start / meta.chunk), last = Math.floor(end / meta.chunk);
-    const { results } = await env.DB.prepare('SELECT n, data FROM video_chunks WHERE id = ?1 AND n BETWEEN ?2 AND ?3 ORDER BY n').bind(id, first, last).all();
+    const { results } = await db.prepare('SELECT n, data FROM video_chunks WHERE id = ?1 AND n BETWEEN ?2 AND ?3 ORDER BY n').bind(id, first, last).all();
     const out = new Uint8Array(end - start + 1);
     for (const r of results) {
       const bytes = toBytes(r.data), base = r.n * meta.chunk;

@@ -20,6 +20,16 @@ Se publica en **Cloudflare Pages**, guarda los datos en **Cloudflare D1** y cada
 
 No hace falta ninguna variable: la clave que firma las sesiones se genera sola y queda en la base. Opcional: si agregás un Secret `HUB_PASSWORD`, el primer usuario solo se puede crear escribiendo esa clave.
 
+## Videos de los reels (recomendado)
+
+En el plan gratis cada base D1 tiene un tope de 500 MB. Para que los videos no llenen la base del hub, van a una base aparte:
+
+1. Storage & Databases › D1 › Create. Nombre: `ah-videos`.
+2. En el proyecto: Settings › Bindings › Add › D1 database. Variable name: `VIDEOS`. Base: `ah-videos`.
+3. Deployments › Retry deployment.
+
+Con esa base hay 450 MB para videos. Sin ella, los videos usan la base principal con un tope de 150 MB, para no poner en riesgo el resto de los datos.
+
 ## Usuarios
 
 En "Datos y copia" › Usuarios, un administrador agrega personas (usuario, contraseña inicial y rol), les pone una contraseña nueva o las borra. Todos ven y editan los mismos datos; solo los administradores gestionan usuarios. Cada uno cambia su contraseña en "Datos y copia" › Mi cuenta.
