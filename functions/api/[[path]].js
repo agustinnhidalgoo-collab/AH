@@ -16,6 +16,11 @@ const ROLES = new Set(['admin', 'member']);
 const AVATAR_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 const MAX_AVATAR = 150_000;
 const MAX_MEDIA = 900_000; // una imagen en base64; cada imagen va en su propia fila
+// Videos: D1 no guarda filas de más de 2 MB, así que cada video se parte en pedazos de 1,5 MB.
+const VIDEO_CHUNK = 1_500_000;
+const MAX_VIDEO = 80 * 1024 * 1024;
+const VIDEO_TYPES = new Set(['video/mp4', 'video/quicktime', 'video/webm']);
+const MAX_RANGE = 3_000_000; // lo que se manda por pedido al reproducir
 const MEDIA_RE = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/;
 
 const enc = new TextEncoder();
@@ -78,6 +83,8 @@ async function ensureTables(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, hash TEXT NOT NULL, salt TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, type TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, chunk INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS video_chunks (id TEXT NOT NULL, n INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (id, n))'),
   ]);
   // Columna agregada después: en bases viejas se suma sola (si ya existe, el error se ignora).
   try { await db.prepare('ALTER TABLE users ADD COLUMN avatar TEXT').run(); } catch { /* ya existe */ }
@@ -191,6 +198,70 @@ async function changeOwnPassword(request, env, secret, me) {
   return json({ ok: true }, 200, { 'set-cookie': await sessionCookie(secret, { ...row, salt }) });
 }
 
+const toBytes = (v) => (v instanceof Uint8Array ? v : new Uint8Array(v instanceof ArrayBuffer ? v : v || []));
+
+async function video(request, env, path) {
+  const method = request.method;
+  if (path.length === 1 && method === 'POST') {
+    const b = await readBody(request);
+    const type = String(b.type || ''), size = Number(b.size);
+    if (!VIDEO_TYPES.has(type)) return json({ error: 'Subí el video en MP4, MOV o WebM.' }, 400);
+    if (!(size > 0) || size > MAX_VIDEO) return json({ error: 'El video tiene que pesar menos de 80 MB.' }, 400);
+    const id = crypto.randomUUID();
+    await env.DB.prepare('INSERT INTO videos (id, type, size, chunk, done, created_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)').bind(id, type, size, VIDEO_CHUNK, new Date().toISOString()).run();
+    return json({ id, chunk: VIDEO_CHUNK, url: '/api/video/' + id });
+  }
+  const id = String(path[1] || '');
+  if (!/^[0-9a-f-]{36}$/.test(id)) return json({ error: 'Ruta inválida.' }, 400);
+  const meta = await env.DB.prepare('SELECT type, size, chunk, done FROM videos WHERE id = ?1').bind(id).first();
+  if (!meta) return json({ error: 'No existe ese video.' }, 404);
+  const total = Math.ceil(meta.size / meta.chunk);
+
+  if (path.length === 3 && method === 'PUT') {
+    const n = Number(path[2]);
+    if (!Number.isInteger(n) || n < 0 || n >= total || meta.done) return json({ error: 'Parte inválida.' }, 400);
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    const expected = n === total - 1 ? meta.size - n * meta.chunk : meta.chunk;
+    if (bytes.length !== expected) return json({ error: 'La parte llegó incompleta. Probá de nuevo.' }, 400);
+    await env.DB.prepare('INSERT INTO video_chunks (id, n, data) VALUES (?1, ?2, ?3) ON CONFLICT(id, n) DO UPDATE SET data = excluded.data').bind(id, n, bytes).run();
+    return json({ ok: true });
+  }
+  if (path.length === 3 && path[2] === 'done' && method === 'POST') {
+    const { n } = await env.DB.prepare('SELECT COUNT(*) AS n FROM video_chunks WHERE id = ?1').bind(id).first();
+    if (n !== total) return json({ error: 'Faltan partes del video.' }, 400);
+    await env.DB.prepare('UPDATE videos SET done = 1 WHERE id = ?1').bind(id).run();
+    return json({ ok: true });
+  }
+  if (path.length === 2 && method === 'DELETE') {
+    await env.DB.batch([env.DB.prepare('DELETE FROM video_chunks WHERE id = ?1').bind(id), env.DB.prepare('DELETE FROM videos WHERE id = ?1').bind(id)]);
+    return json({ ok: true });
+  }
+  if (path.length === 2 && method === 'GET') {
+    if (!meta.done) return json({ error: 'El video todavía se está subiendo.' }, 409);
+    let start = 0, end = meta.size - 1, partial = false;
+    const m = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') || '');
+    if (m) {
+      partial = true;
+      if (m[1] === '') { start = Math.max(0, meta.size - Number(m[2])); }
+      else { start = Number(m[1]); if (m[2] !== '') end = Math.min(end, Number(m[2])); }
+      if (start > end || start >= meta.size) return new Response(null, { status: 416, headers: { 'content-range': `bytes */${meta.size}` } });
+    }
+    if (end - start + 1 > MAX_RANGE) { end = start + MAX_RANGE - 1; partial = true; }
+    const first = Math.floor(start / meta.chunk), last = Math.floor(end / meta.chunk);
+    const { results } = await env.DB.prepare('SELECT n, data FROM video_chunks WHERE id = ?1 AND n BETWEEN ?2 AND ?3 ORDER BY n').bind(id, first, last).all();
+    const out = new Uint8Array(end - start + 1);
+    for (const r of results) {
+      const bytes = toBytes(r.data), base = r.n * meta.chunk;
+      const from = Math.max(start, base), to = Math.min(end, base + bytes.length - 1);
+      if (to >= from) out.set(bytes.subarray(from - base, to - base + 1), from - start);
+    }
+    const headers = { 'content-type': meta.type, 'accept-ranges': 'bytes', 'content-length': String(out.length), 'cache-control': 'private, max-age=31536000, immutable', 'x-content-type-options': 'nosniff' };
+    if (partial) headers['content-range'] = `bytes ${start}-${end}/${meta.size}`;
+    return new Response(out, { status: partial ? 206 : 200, headers });
+  }
+  return json({ error: 'Método no permitido.' }, 405);
+}
+
 export async function onRequest({ request, env, params }) {
   if (!env.DB) return json({ error: 'Falta vincular la base D1 con el nombre DB.' }, 500);
   await ensureTables(env.DB);
@@ -220,6 +291,8 @@ export async function onRequest({ request, env, params }) {
   }
   if (path[0] === 'password' && method === 'POST') return changeOwnPassword(request, env, secret, me);
   if (path[0] === 'users') return users(request, env, me, path);
+
+  if (path[0] === 'video') return video(request, env, path);
 
   if (path[0] === 'media') {
     if (path.length === 1 && method === 'POST') {
