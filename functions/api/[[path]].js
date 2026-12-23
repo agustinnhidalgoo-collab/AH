@@ -5,7 +5,7 @@
 // Opcional: HUB_PASSWORD (Secret) exige esa clave para crear el primer usuario.
 
 const COLS = new Set(['contents', 'clients', 'quotes', 'projects', 'tasks', 'payments', 'expenses', 'hours', 'metrics', 'goals', 'ideas', 'resources', 'services', 'config']);
-const MAX_BODY = 500_000;
+const MAX_BODY = 1_800_000; // D1 acepta filas de hasta 2 MB (un carrusel de 10 fotos entra)
 const SESSION_DAYS = 30;
 const MAX_FAILS = 8; // intentos fallidos permitidos por IP...
 const FAIL_WINDOW = 15 * 60; // ...en 15 minutos
