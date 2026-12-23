@@ -1,7 +1,8 @@
 // API del hub AH. Cada persona entra con su usuario y contraseña.
-// Variable necesaria en Pages (tipo Secret): HUB_PASSWORD, de 10 caracteres o más.
-//   Sirve como clave de instalación (para crear el primer usuario) y para firmar las sesiones.
-// Binding necesario: base D1 con el nombre DB.
+// Binding necesario: base D1 con el nombre DB. No hace falta ninguna variable:
+//   la primera persona que entra crea su usuario y queda como administrador,
+//   y la clave que firma las sesiones se genera sola y se guarda en la base.
+// Opcional: HUB_PASSWORD (Secret) exige esa clave para crear el primer usuario.
 
 const COLS = new Set(['contents', 'clients', 'quotes', 'projects', 'tasks', 'payments', 'expenses', 'hours', 'metrics', 'goals', 'ideas', 'resources', 'services', 'config']);
 const MAX_BODY = 500_000;
@@ -64,15 +65,25 @@ async function currentUser(request, env, secret) {
   return sameBytes(enc.encode(sig), enc.encode(await sign(secret, username, exp, user.salt))) ? user : null;
 }
 
-let tablesReady = false;
+const ready = new WeakSet();
 async function ensureTables(db) {
-  if (tablesReady) return;
+  if (ready.has(db)) return;
   await db.batch([
     db.prepare('CREATE TABLE IF NOT EXISTS docs (col TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (col, id))'),
     db.prepare('CREATE TABLE IF NOT EXISTS login_fails (ip TEXT PRIMARY KEY, n INTEGER NOT NULL, first_at INTEGER NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, hash TEXT NOT NULL, salt TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
   ]);
-  tablesReady = true;
+  ready.add(db);
+}
+
+const secrets = new WeakMap();
+async function sessionSecret(db) {
+  if (secrets.has(db)) return secrets.get(db);
+  await db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)').bind('session_secret', b64url(crypto.getRandomValues(new Uint8Array(32)))).run();
+  const value = (await db.prepare('SELECT value FROM settings WHERE key = ?1').bind('session_secret').first()).value;
+  secrets.set(db, value);
+  return value;
 }
 
 const readBody = async (request) => { try { const b = await request.json(); return b && typeof b === 'object' ? b : {}; } catch { return {}; } };
@@ -104,7 +115,8 @@ async function setup(request, env, secret, ip) {
   const f = await tooManyFails(env, ip);
   if (f.blocked) return BLOCKED();
   const b = await readBody(request);
-  if (!(await sameText(String(b.key || ''), secret))) { await addFail(env, ip, f.recent); return json({ error: 'La clave de instalación no es correcta.' }, 401); }
+  const key = String(env.HUB_PASSWORD || '');
+  if (key && !(await sameText(String(b.key || ''), key))) { await addFail(env, ip, f.recent); return json({ error: 'La clave de instalación no es correcta.' }, 401); }
   const username = cleanUser(b.username), password = String(b.password || '');
   if (!USER_RE.test(username)) return json({ error: 'El usuario solo puede tener letras, números, punto, guion o guion bajo (2 a 32).' }, 400);
   const bad = checkPassword(password);
@@ -173,10 +185,9 @@ async function changeOwnPassword(request, env, secret, me) {
 }
 
 export async function onRequest({ request, env, params }) {
-  const secret = String(env.HUB_PASSWORD || '');
-  if (secret.length < 10) return json({ error: 'Falta configurar HUB_PASSWORD (10 caracteres o más) en Cloudflare Pages.' }, 500);
   if (!env.DB) return json({ error: 'Falta vincular la base D1 con el nombre DB.' }, 500);
   await ensureTables(env.DB);
+  const secret = await sessionSecret(env.DB);
 
   const path = [].concat(params.path || []);
   const method = request.method;
@@ -185,7 +196,7 @@ export async function onRequest({ request, env, params }) {
   // Todo lo que no sea lectura exige el encabezado propio de la página (bloquea envíos desde otros sitios).
   if (method !== 'GET' && request.headers.get('x-ah') !== '1') return json({ error: 'Solicitud no permitida.' }, 403);
 
-  if (path[0] === 'status' && method === 'GET') return json({ needsSetup: (await userCount(env.DB)) === 0 });
+  if (path[0] === 'status' && method === 'GET') return json({ needsSetup: (await userCount(env.DB)) === 0, needsKey: !!env.HUB_PASSWORD });
   if (path[0] === 'setup' && method === 'POST') return setup(request, env, secret, ip);
   if (path[0] === 'login' && method === 'POST') return login(request, env, secret, ip);
   if (path[0] === 'logout' && method === 'POST') return json({ ok: true }, 200, { 'set-cookie': cookie('', 0) });

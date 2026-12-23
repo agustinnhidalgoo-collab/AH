@@ -15,11 +15,10 @@ Se publica en **Cloudflare Pages**, guarda los datos en **Cloudflare D1** y cada
 2. **Crear el sitio.** Workers & Pages › Create › Pages › Connect to Git. Elegí este repositorio.
    - Framework preset: None. Build command: vacío. Build output directory: `public`.
 3. **Conectar la base.** En el proyecto: Settings › Bindings › Add › D1 database. Variable name: `DB`. Base: `ah-studio`.
-4. **Poner la clave de instalación.** En el proyecto: Settings › Variables and Secrets › Add. Type: **Secret**. Variable name: `HUB_PASSWORD`. Value: una clave de 10 caracteres o más que no uses en otro lado. Guardá.
-   - Solo se usa para crear el primer usuario y para firmar las sesiones. Si la cambiás, todas las sesiones se cierran (los usuarios siguen existiendo).
-5. **Volver a publicar.** Deployments › en la última publicación, ⋯ › Retry deployment (la base y la clave se aplican en la próxima publicación).
-6. **Crear tu usuario.** Abrí el sitio: la primera vez pide la clave de instalación, un usuario y una contraseña. Ese usuario queda como administrador.
-7. **Cargar los datos actuales.** Tocá "Datos y copia" › Importar copia y elegí `AH-datos-para-importar.json`.
+4. **Crear tu usuario.** Abrí el sitio apenas se publique: la primera persona que entra elige usuario y contraseña y queda como administrador. Hacelo enseguida, antes de pasarle el link a nadie.
+5. **Cargar los datos actuales.** Tocá "Datos y copia" › Importar copia y elegí `AH-datos-para-importar.json`.
+
+No hace falta ninguna variable: la clave que firma las sesiones se genera sola y queda en la base. Opcional: si agregás un Secret `HUB_PASSWORD`, el primer usuario solo se puede crear escribiendo esa clave.
 
 ## Usuarios
 
