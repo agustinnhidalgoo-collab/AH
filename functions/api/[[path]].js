@@ -15,6 +15,8 @@ const USER_RE = /^[a-z0-9._-]{2,32}$/;
 const ROLES = new Set(['admin', 'member']);
 const AVATAR_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 const MAX_AVATAR = 150_000;
+const MAX_MEDIA = 900_000; // una imagen en base64; cada imagen va en su propia fila
+const MEDIA_RE = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/;
 
 const enc = new TextEncoder();
 const json = (data, status = 200, extra = {}) => new Response(JSON.stringify(data), {
@@ -75,6 +77,7 @@ async function ensureTables(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS login_fails (ip TEXT PRIMARY KEY, n INTEGER NOT NULL, first_at INTEGER NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, hash TEXT NOT NULL, salt TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, type TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL)'),
   ]);
   // Columna agregada después: en bases viejas se suma sola (si ya existe, el error se ignora).
   try { await db.prepare('ALTER TABLE users ADD COLUMN avatar TEXT').run(); } catch { /* ya existe */ }
@@ -217,6 +220,30 @@ export async function onRequest({ request, env, params }) {
   }
   if (path[0] === 'password' && method === 'POST') return changeOwnPassword(request, env, secret, me);
   if (path[0] === 'users') return users(request, env, me, path);
+
+  if (path[0] === 'media') {
+    if (path.length === 1 && method === 'POST') {
+      const data = String((await readBody(request)).data || '');
+      const m = MEDIA_RE.exec(data);
+      if (!m || data.length > MAX_MEDIA) return json({ error: 'La imagen no es válida o es demasiado grande.' }, 400);
+      const id = crypto.randomUUID();
+      await env.DB.prepare('INSERT INTO media (id, type, data, created_at) VALUES (?1, ?2, ?3, ?4)').bind(id, m[1], m[2], new Date().toISOString()).run();
+      return json({ id, url: '/api/media/' + id });
+    }
+    const mid = String(path[1] || '');
+    if (path.length !== 2 || !/^[0-9a-f-]{36}$/.test(mid)) return json({ error: 'Ruta inválida.' }, 400);
+    if (method === 'GET') {
+      const row = await env.DB.prepare('SELECT type, data FROM media WHERE id = ?1').bind(mid).first();
+      if (!row) return json({ error: 'No existe esa imagen.' }, 404);
+      const bin = Uint8Array.from(atob(row.data), (c) => c.charCodeAt(0));
+      return new Response(bin, { headers: { 'content-type': row.type, 'cache-control': 'private, max-age=31536000, immutable', 'x-content-type-options': 'nosniff' } });
+    }
+    if (method === 'DELETE') {
+      await env.DB.prepare('DELETE FROM media WHERE id = ?1').bind(mid).run();
+      return json({ ok: true });
+    }
+    return json({ error: 'Método no permitido.' }, 405);
+  }
 
   if (path[0] === 'all' && method === 'GET') {
     const { results } = await env.DB.prepare('SELECT col, id, data FROM docs').all();
