@@ -79,6 +79,7 @@ async function ensureTables(db) {
   if (ready.has(db)) return;
   await db.batch([
     db.prepare('CREATE TABLE IF NOT EXISTS docs (col TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (col, id))'),
+    db.prepare('CREATE TABLE IF NOT EXISTS trash (col TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, deleted_at TEXT NOT NULL, deleted_by TEXT)'),
     db.prepare('CREATE TABLE IF NOT EXISTS login_fails (ip TEXT PRIMARY KEY, n INTEGER NOT NULL, first_at INTEGER NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, hash TEXT NOT NULL, salt TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
@@ -340,6 +341,24 @@ export async function onRequest({ request, env, params }) {
     return json({ error: 'Método no permitido.' }, 405);
   }
 
+  // Papelera: nada se borra para siempre. Lo eliminado queda acá y se puede restaurar.
+  if (path[0] === 'trash') {
+    if (path.length === 1 && method === 'GET') {
+      const { results } = await env.DB.prepare('SELECT rowid AS rid, col, id, data, deleted_at, deleted_by FROM trash ORDER BY deleted_at DESC LIMIT 1000').all();
+      return json(results.map(r => ({ rid: r.rid, col: r.col, id: r.id, data: JSON.parse(r.data), deletedAt: r.deleted_at, by: r.deleted_by })));
+    }
+    if (path.length === 3 && path[2] === 'restore' && method === 'POST') {
+      const row = await env.DB.prepare('SELECT rowid AS rid, col, id, data FROM trash WHERE rowid = ?1').bind(Number(path[1])).first();
+      if (!row) return json({ error: 'Ya no está en la papelera.' }, 404);
+      await env.DB.batch([
+        env.DB.prepare('INSERT INTO docs (col, id, data, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(col, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at').bind(row.col, row.id, row.data, new Date().toISOString()),
+        env.DB.prepare('DELETE FROM trash WHERE rowid = ?1').bind(row.rid),
+      ]);
+      return json({ ok: true });
+    }
+    return json({ error: 'Ruta inválida.' }, 400);
+  }
+
   if (path[0] === 'all' && method === 'GET') {
     const { results } = await env.DB.prepare('SELECT col, id, data FROM docs').all();
     const out = {};
@@ -362,7 +381,10 @@ export async function onRequest({ request, env, params }) {
     return json({ ok: true });
   }
   if (method === 'DELETE') {
-    await env.DB.prepare('DELETE FROM docs WHERE col = ?1 AND id = ?2').bind(col, id).run();
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO trash (col, id, data, deleted_at, deleted_by) SELECT col, id, data, ?3, ?4 FROM docs WHERE col = ?1 AND id = ?2').bind(col, id, new Date().toISOString(), me.username),
+      env.DB.prepare('DELETE FROM docs WHERE col = ?1 AND id = ?2').bind(col, id),
+    ]);
     return json({ ok: true });
   }
   return json({ error: 'Método no permitido.' }, 405);
